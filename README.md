@@ -77,7 +77,7 @@ services.Configure<SqlServerOptions>(Configuration.GetSection("SignalR:SqlServer
 
 ## OpenTelemetry Support
 
-This library includes OpenTelemetry instrumentation that wraps background database queries in activities, making them more easily identified and grouped in your collected telemetry.
+The library records traces of the messages it publishes and receives, and metrics for its database reads and writes.
 
 ### Setup
 
@@ -99,10 +99,15 @@ builder.Services.AddOpenTelemetry()
 
 The library creates activities for the following operations:
 - `SignalR.SqlServer.Install` - Database schema installation/setup
-- `SignalR.SqlServer.Start` - Receiver startup operations
-- `SignalR.SqlServer.Listen` - Service Broker listening operations (database reads)
-- `SignalR.SqlServer.Poll` - Polling operations (database reads, when Service Broker is not used)
+- `SignalR.SqlServer.Start` - The receiver starting up. If Service Broker can't be used, this span has a `signalr.sql.service_broker_unavailable` event.
+- `SignalR.SqlServer.Receive` - The receiver handling the messages that one database read returned. Spans for the hub's work on those messages go under it.
+- `SignalR.SqlServer.Poll` - A database read while polling for messages. If `TraceReads` is on, every read has one. Otherwise the only ones are error spans for reads that fail.
+- `SignalR.SqlServer.Listen` - A database read while waiting for Service Broker notifications. If `TraceReads` is on, every read has one. Otherwise the only ones are error spans for reads that fail and for Service Broker errors.
 - `SignalR.SqlServer.Publish` - Message publishing operations (database writes)
+
+By default, the receiver's database reads don't appear in traces. When a read returns messages, the receiver handles them in a `Receive` span. The receiver turns off OpenTelemetry instrumentation while each query runs, using the SDK's `SuppressInstrumentationScope`, so SqlClient instrumentation records no span for the query, whatever sampler the app uses. Tracers that don't use the OpenTelemetry SDK aren't affected. To drop the queries there, have the tracer's span filter or sampler check `SqlServerBackplane.IsReadingMessages`. That property is true while the receiver runs its query, including inside the tracer's hooks for that SQL command.
+
+Set `TraceReads = true` in `SqlServerOptions` to see every read. Each read then has its own trace, with a short `Poll` or `Listen` span at the top. Under it are SqlClient's span for the query and, if the read returned messages, the `Receive` span. When polling, the receiver can read several times a second, so this adds a lot of traces.
 
 ### Metrics
 
@@ -114,36 +119,6 @@ The library also provides metrics to help monitor the health and performance of 
 - `signalr.sqlserver.rows_written_total` - Counter tracking the total number of message rows written to SQL Server
 
 These metrics help you understand polling patterns, database performance, message throughput, and can be useful for tuning performance or identifying when Service Broker fallback to polling occurs.
-
-### Filtering Noise
-
-Since the SQL Server backplane performs frequent polling operations, you may want to filter out successful, fast queries to reduce trace noise. 
-
-The following example assumes using package `OpenTelemetry.Instrumentation.SqlClient >= 1.12.0-beta.3` for SqlClient instrumentation. There are currently [4 different packages for SqlClient instrumentation](https://github.com/dotnet/aspire/issues/2427#issuecomment-3259572206), so your method of collecting or filtering the command details may vary if you're using Aspire's instrumentation or Azure Monitor's instrumentation. Be sure to update the CommandText filter if you customize the schema name:
-
-``` cs
-builder.Services.AddOpenTelemetry()
-    .WithTracing(tracing => tracing
-        .AddSqlClientInstrumentation()
-        .AddSource("IntelliTect.AspNetCore.SignalR.SqlServer")
-        .AddProcessor<SignalRTelemetryNoiseFilter>()
-    );
-
-internal sealed class SignalRTelemetryNoiseFilter : BaseProcessor<Activity>
-{
-    public override void OnEnd(Activity activity)
-    {
-        if (activity.Status != ActivityStatusCode.Error &&
-            activity.Duration.TotalMilliseconds < 100 &&
-            (activity.GetTagItem("db.query.text") ?? activity.GetTagItem("db.statement")) is string command &&
-            command.StartsWith("SELECT [PayloadId], [Payload], [InsertedOn] FROM [SignalR]"))
-        {
-            // Sample out successful and fast SignalR queries
-            activity.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
-        }
-    }
-}
-```
 
 ## Caveats
 

@@ -16,7 +16,7 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer.Tests
     {
         // Per-runtime database: each target framework's test run executes in parallel.
         private static readonly string databaseName = "SignalRUnitTestsDb_net" + Environment.Version.Major;
-        private static readonly string connectionString =
+        internal static readonly string connectionString =
             (Environment.GetEnvironmentVariable("SIGNALR_TESTS_SQLSERVER")
                 ?? "Server=localhost;Trusted_Connection=True;Timeout=5;TrustServerCertificate=True")
             + ";Database=" + databaseName;
@@ -149,7 +149,7 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer.Tests
             await receiverTask;
         }
 
-        private static async Task CreateDatabaseAsync()
+        internal static async Task CreateDatabaseAsync()
         {
             try
             {

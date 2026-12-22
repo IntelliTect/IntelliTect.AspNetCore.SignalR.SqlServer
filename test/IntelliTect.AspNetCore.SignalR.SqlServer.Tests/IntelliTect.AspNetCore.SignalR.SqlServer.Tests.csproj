@@ -8,6 +8,8 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.MessagePack" Version="8.0.34" />
+    <PackageReference Include="OpenTelemetry.Exporter.InMemory" Version="1.22.0" />
+    <PackageReference Include="OpenTelemetry.Instrumentation.SqlClient" Version="1.22.0" />
     <PackageReference Include="TUnit" Version="1.87.12" />
   </ItemGroup>
 
