@@ -1,5 +1,4 @@
 using System.Data.Common;
-using System.Diagnostics;
 using DemoServer;
 using IntelliTect.AspNetCore.SignalR.SqlServer;
 using Microsoft.AspNetCore.SignalR;
@@ -39,7 +38,6 @@ builder.Services.AddOpenTelemetry()
     .WithTracing(tracing => tracing
         .AddSource(builder.Environment.ApplicationName)
         .AddSource("IntelliTect.AspNetCore.SignalR.SqlServer")
-        .AddProcessor<SignalRMessagesNoiseFilterProcessor>()
         .AddAspNetCoreInstrumentation()
         .AddSqlClientInstrumentation()
 );
@@ -98,19 +96,3 @@ app.MapPost("/api/broadcast", async (IHubContext<ChatHubA> hubContext, Broadcast
 app.Run();
 
 public record BroadcastRequest(string Message);
-
-
-internal sealed class SignalRMessagesNoiseFilterProcessor : BaseProcessor<Activity>
-{
-    public override void OnEnd(Activity activity)
-    {
-        if (activity.Status != ActivityStatusCode.Error &&
-            activity.Duration.TotalMilliseconds < 100 &&
-            (activity.GetTagItem("db.query.text") ?? activity.GetTagItem("db.statement")) is string command &&
-            command.StartsWith("SELECT [PayloadId], [Payload], [InsertedOn] FROM [SignalR"))
-        {
-            // Sample out successful and fast SignalR queries
-            activity.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
-        }
-    }
-}

@@ -73,5 +73,12 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer
         /// Flag enum that specifies the allowed modes for retrieving messages from SQL Server. Default Auto.
         /// </summary>
         public SqlServerMessageMode Mode { get; set; } = SqlServerMessageMode.Auto;
+
+        /// <summary>
+        /// If true, every read of the messages table gets a short <c>SignalR.SqlServer.Poll</c> or <c>SignalR.SqlServer.Listen</c> span,
+        /// with SqlClient's span for the query under it. If false (the default), reads that return no messages have no span,
+        /// and OpenTelemetry instrumentation is turned off while each read runs.
+        /// </summary>
+        public bool TraceReads { get; set; } = false;
     }
 }

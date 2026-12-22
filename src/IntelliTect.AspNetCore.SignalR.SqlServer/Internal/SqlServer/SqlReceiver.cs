@@ -43,8 +43,11 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer.Internal
         private bool _disposed;
         private readonly string _maxIdSql = "SELECT [PayloadId] FROM [{0}].[{1}_Id]";
         private readonly string _selectSql = "SELECT [PayloadId], [Payload], [InsertedOn] FROM [{0}].[{1}] WHERE [PayloadId] > @PayloadId";
-        private readonly TimeSpan _activityMaxDuration = TimeSpan.FromMinutes(10);
-        
+
+        private const string PollActivityName = "SignalR.SqlServer.Poll";
+        private const string ListenActivityName = "SignalR.SqlServer.Listen";
+        private const string ReceiveActivityName = "SignalR.SqlServer.Receive";
+
         private static readonly Histogram<double> _pollDelayHistogram = SqlServerOptions.Meter.CreateHistogram<double>(
             "signalr.sqlserver.poll_delay",
             "ms",
@@ -105,6 +108,10 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer.Internal
                 if (useBroker)
                 {
                     useBroker = StartSqlDependencyListener();
+                    if (!useBroker)
+                    {
+                        activity?.AddEvent(new ActivityEvent("signalr.sql.service_broker_unavailable"));
+                    }
                 }
             }
 
@@ -133,16 +140,13 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer.Internal
             {
                 if (cancellationToken.IsCancellationRequested) return;
 
-                using var activity = SqlServerOptions.ActivitySource.StartActivity("SignalR.SqlServer.Listen");
-                activity?.SetTag("signalr.hub", _tracePrefix);
-
                 try
                 {
                     _logger.LogDebug("{HubStream}: Setting up SQL notification", _tracePrefix);
 
                     var tcs = new TaskCompletionSource<SqlNotificationEventArgs>();
                     var cancelReg = cancellationToken.Register((t) => ((TaskCompletionSource<SqlNotificationEventArgs>)t!).TrySetCanceled(), tcs);
-                    var recordCount = await ReadRows(command =>
+                    var recordCount = await ReadRows(ListenActivityName, command =>
                     {
                         var dependency = new SqlDependency(command, null, (int)_dependencyTimeout.TotalSeconds);
                         dependency.OnChange += (o, e) => tcs.SetResult(e);
@@ -154,7 +158,7 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer.Internal
                         // Keep consuming as fast as we can until we stop getting more messages.
                         while (recordCount > 0)
                         {
-                            recordCount = await ReadRows(null);
+                            recordCount = await ReadRows(ListenActivityName, null);
                         }
 
                         _logger.LogDebug("{HubStream}: Records were returned by the command that sets up the SQL notification, restarting the receive loop", _tracePrefix);
@@ -180,7 +184,7 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer.Internal
                             // will go unused due to the fact that we pulled back rows.
                             do
                             {
-                                recordCount = await ReadRows(null);
+                                recordCount = await ReadRows(ListenActivityName, null);
                             } while (recordCount > 0);
                             continue;
 
@@ -190,7 +194,9 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer.Internal
                             break;
 
                         case SqlNotificationType.Change:
-                            throw new InvalidOperationException($"Unexpected SQL notification Type={depResult.Type}, Source={depResult.Source}, Info={depResult.Info}");
+                            var unexpected = new InvalidOperationException($"Unexpected SQL notification Type={depResult.Type}, Source={depResult.Source}, Info={depResult.Info}");
+                            RecordFailure(ListenActivityName, unexpected.Message, unexpected);
+                            throw unexpected;
 
                         case SqlNotificationType.Subscribe:
                             _logger.LogError("{HubStream}: SQL notification subscription error: Type={1}, Source={2}, Info={3}", _tracePrefix, depResult.Type, depResult.Source, depResult.Info);
@@ -203,9 +209,7 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer.Internal
                             else
                             {
                                 // Unknown subscription error, let's stop using query notifications
-                                activity?.SetStatus(ActivityStatusCode.Error);
-                                // Dispose so this activity doesn't become the parent of the next loop.
-                                activity?.Dispose();
+                                RecordFailure(ListenActivityName, $"SQL notification subscription error: Type={depResult.Type}, Source={depResult.Source}, Info={depResult.Info}");
                                 _notificationsDisabled = true;
                                 await StartLoop();
                                 return;
@@ -216,7 +220,6 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer.Internal
                 catch (TaskCanceledException) { return; }
                 catch (Exception ex)
                 {
-                    activity?.SetStatus(ActivityStatusCode.Error);
                     _logger.LogError(ex, "{HubStream}: Error in SQL notification loop", _tracePrefix);
 
                     await Task.Delay(1000, cancellationToken);
@@ -233,77 +236,59 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer.Internal
         /// </summary>
         private async Task PollingLoop(CancellationToken cancellationToken)
         {
-            var activity = SqlServerOptions.ActivitySource.StartActivity("SignalR.SqlServer.Poll");
-            activity?.SetTag("signalr.hub", _tracePrefix);
-
-            try
+            var delays = _updateLoopRetryDelays;
+            for (var retrySetIndex = 0; retrySetIndex < delays.Length; retrySetIndex++)
             {
-                var delays = _updateLoopRetryDelays;
-                for (var retrySetIndex = 0; retrySetIndex < delays.Length; retrySetIndex++)
+                Tuple<int, int> retry = delays[retrySetIndex];
+                var retryDelay = retry.Item1;
+                var numRetries = retry.Item2;
+
+                for (var retryIndex = 0; retryIndex < numRetries; retryIndex++)
                 {
-                    Tuple<int, int> retry = delays[retrySetIndex];
-                    var retryDelay = retry.Item1;
-                    var numRetries = retry.Item2;
+                    if (cancellationToken.IsCancellationRequested) return;
 
-                    for (var retryIndex = 0; retryIndex < numRetries; retryIndex++)
+                    var recordCount = 0;
+                    try
                     {
-                        if (cancellationToken.IsCancellationRequested) return;
-
-                        // Restart activity every 10 minutes to prevent long-running activities
-                        if (activity != null && DateTime.UtcNow - activity.StartTimeUtc > _activityMaxDuration)
+                        if (retryDelay > 0)
                         {
-                            activity?.Dispose();
-                            activity = SqlServerOptions.ActivitySource.StartActivity("SignalR.SqlServer.Poll");
-                            activity?.SetTag("signalr.hub", _tracePrefix);
+                            _logger.LogTrace("{HubStream}: Waiting {Delay}ms before checking for messages again", _tracePrefix, retryDelay);
+
+                            await Task.Delay(retryDelay, cancellationToken);
                         }
 
-                        var recordCount = 0;
-                        try
-                        {
-                            if (retryDelay > 0)
-                            {
-                                _logger.LogTrace("{HubStream}: Waiting {Delay}ms before checking for messages again", _tracePrefix, retryDelay);
+                        recordCount = await ReadRows(PollActivityName, null);
 
-                                await Task.Delay(retryDelay, cancellationToken);
-                            }
+                        // Record polling delay distribution to show backoff patterns
+                        _pollDelayHistogram.Record(retryDelay,
+                            new KeyValuePair<string, object?>("signalr.hub", _tracePrefix));
+                    }
+                    catch (TaskCanceledException) { return; }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "{HubStream}: Error in SQL polling loop", _tracePrefix);
+                    }
 
-                            recordCount = await ReadRows(null);
-                            
-                            // Record polling delay distribution to show backoff patterns
-                            _pollDelayHistogram.Record(retryDelay, 
-                                new KeyValuePair<string, object?>("signalr.hub", _tracePrefix));
-                        }
-                        catch (TaskCanceledException) { return; }
-                        catch (Exception ex)
-                        {
-                            _logger.LogError(ex, "{HubStream}: Error in SQL polling loop", _tracePrefix);
-                        }
+                    if (recordCount > 0)
+                    {
+                        _logger.LogDebug("{HubStream}: {RecordCount} records received", _tracePrefix, recordCount);
 
-                        if (recordCount > 0)
-                        {
-                            _logger.LogDebug("{HubStream}: {RecordCount} records received", _tracePrefix, recordCount);
+                        // We got records so start the retry loop again
+                        // at the lowest delay.
+                        retrySetIndex = -1;
+                        break;
+                    }
 
-                            // We got records so start the retry loop again
-                            // at the lowest delay.
-                            retrySetIndex = -1;
-                            break;
-                        }
+                    _logger.LogTrace("{HubStream}: No records received", _tracePrefix);
 
-                        _logger.LogTrace("{HubStream}: No records received", _tracePrefix);
+                    var isLastRetry = retrySetIndex == delays.Length - 1 && retryIndex == numRetries - 1;
 
-                        var isLastRetry = retrySetIndex == delays.Length - 1 && retryIndex == numRetries - 1;
-
-                        if (isLastRetry)
-                        {
-                            // Last retry loop so just stay looping on the last retry delay
-                            retryIndex--;
-                        }
+                    if (isLastRetry)
+                    {
+                        // Last retry loop so just stay looping on the last retry delay
+                        retryIndex--;
                     }
                 }
-            }
-            finally
-            {
-                activity?.Dispose();
             }
 
             _logger.LogDebug("{HubStream}: SQL polling loop fell out", _tracePrefix);
@@ -339,52 +324,106 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer.Internal
         /// <summary>
         /// Execute a query against the database to look for rows newer than <see cref="_lastPayloadId"/>
         /// </summary>
+        /// <param name="activityName">The name of the span for this read. With <see cref="SqlServerOptions.TraceReads"/> every read has one, and otherwise only a read whose query fails.</param>
         /// <param name="beforeExecute"></param>
         /// <returns></returns>
-        private async Task<int> ReadRows(Action<SqlCommand>? beforeExecute)
+        private async Task<int> ReadRows(string activityName, Action<SqlCommand>? beforeExecute)
         {
-            using var connection = new SqlConnection(_options.ConnectionString);
-            using var command = new SqlCommand
-            {
-                Connection = connection,
-                CommandText = _selectSql,
-            };
-            command.Parameters.Add(new SqlParameter("PayloadId", _lastPayloadId));
-            await connection.OpenAsync();
-
-            beforeExecute?.Invoke(command);
-
-            // Fetch any rows that might already be available after the last PayloadId.
-            var start = DateTime.UtcNow;
-            var reader = await command.ExecuteReaderAsync();
+            var queryStart = DateTimeOffset.UtcNow;
             var recordCount = 0;
+            Activity? receiveActivity = null;
 
-            while (reader.Read())
+            // Changes to Activity.Current in this async method don't reach the caller.
+            using var readActivity = _options.TraceReads ? StartRootActivity(activityName, ActivityKind.Internal) : null;
+            try
             {
-                recordCount++;
-                await ProcessRecord(reader);
-            }
+                using var connection = new SqlConnection(_options.ConnectionString);
+                using var command = new SqlCommand
+                {
+                    Connection = connection,
+                    CommandText = _selectSql,
+                };
+                command.Parameters.Add(new SqlParameter("PayloadId", _lastPayloadId));
 
-            // Record query duration and rows read metrics
-            if (_queryDurationHistogram.Enabled)
-            {
-                _queryDurationHistogram.Record((DateTime.UtcNow - start).TotalMilliseconds, 
-                    new KeyValuePair<string, object?>("signalr.hub", _tracePrefix));
-            }
-                
-            if (recordCount > 0 && _rowsReadCounter.Enabled)
-            {
-                _rowsReadCounter.Add(recordCount, new KeyValuePair<string, object?>("signalr.hub", _tracePrefix));
-            }
+                DateTime start;
+                SqlDataReader reader;
+                // Without this, SqlClient instrumentation records a span for every read, most of which find nothing.
+                // Suppression also stops this library's spans, so it ends before any of them start.
+                using (_options.TraceReads ? null : OpenTelemetrySuppression.Begin())
+                {
+                    // Cleared before the rows are processed, so the hub's own queries aren't flagged.
+                    SqlServerBackplane.IsReadingMessages = true;
+                    try
+                    {
+                        await connection.OpenAsync();
 
-            return recordCount;
+                        beforeExecute?.Invoke(command);
+
+                        // Fetch any rows that might already be available after the last PayloadId.
+                        start = DateTime.UtcNow;
+                        reader = await command.ExecuteReaderAsync();
+                    }
+                    finally
+                    {
+                        SqlServerBackplane.IsReadingMessages = false;
+                    }
+                }
+
+                while (reader.Read())
+                {
+                    if (recordCount++ == 0)
+                    {
+                        receiveActivity = readActivity != null
+                            ? StartActivity(ReceiveActivityName, ActivityKind.Consumer)
+                            : StartRootActivity(ReceiveActivityName, ActivityKind.Consumer);
+                    }
+                    await ProcessRecord(reader, receiveActivity);
+                }
+
+                // Record query duration and rows read metrics
+                if (_queryDurationHistogram.Enabled)
+                {
+                    _queryDurationHistogram.Record((DateTime.UtcNow - start).TotalMilliseconds,
+                        new KeyValuePair<string, object?>("signalr.hub", _tracePrefix));
+                }
+
+                if (recordCount > 0 && _rowsReadCounter.Enabled)
+                {
+                    _rowsReadCounter.Add(recordCount, new KeyValuePair<string, object?>("signalr.hub", _tracePrefix));
+                }
+
+                return recordCount;
+            }
+            catch (Exception ex)
+            {
+                if (recordCount > 0)
+                {
+                    if (receiveActivity != null) SetError(receiveActivity, ex.Message, ex);
+                }
+                else if (readActivity != null)
+                {
+                    SetError(readActivity, ex.Message, ex);
+                }
+                else
+                {
+                    RecordFailure(activityName, ex.Message, ex, queryStart);
+                }
+                throw;
+            }
+            finally
+            {
+                receiveActivity?.SetTag("signalr.sql.row_count", recordCount);
+                receiveActivity?.Dispose();
+                readActivity?.SetTag("signalr.sql.row_count", recordCount);
+            }
         }
 
         /// <summary>
         /// Process a message row received from the database.
         /// </summary>
         /// <param name="record"></param>
-        private async Task ProcessRecord(IDataRecord record)
+        /// <param name="activity">The <c>Receive</c> span the row is processed in.</param>
+        private async Task ProcessRecord(IDataRecord record, Activity? activity)
         {
             var id = record.GetInt64(0);
             var payload = ((SqlDataReader)record).GetSqlBinary(1);
@@ -394,10 +433,20 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer.Internal
             if (id > _lastPayloadId + 1)
             {
                 _logger.LogError("{HubStream}: Missed message(s) from SQL Server. Expected payload ID {1} but got {2}.", _tracePrefix, _lastPayloadId + 1, id);
+                activity?.AddEvent(new ActivityEvent("signalr.sql.missed_messages", tags: new ActivityTagsCollection
+                {
+                    { "signalr.sql.expected_payload_id", _lastPayloadId + 1 },
+                    { "signalr.sql.payload_id", id },
+                }));
             }
             else if (id <= _lastPayloadId)
             {
                 _logger.LogInformation("{HubStream}: Duplicate message(s) or payload ID reset from SQL Server. Last payload ID {1}, this payload ID {2}", _tracePrefix, _lastPayloadId, id);
+                activity?.AddEvent(new ActivityEvent("signalr.sql.duplicate_messages", tags: new ActivityTagsCollection
+                {
+                    { "signalr.sql.last_payload_id", _lastPayloadId },
+                    { "signalr.sql.payload_id", id },
+                }));
             }
 
             _lastPayloadId = id;
@@ -407,6 +456,56 @@ namespace IntelliTect.AspNetCore.SignalR.SqlServer.Internal
             _logger.LogTrace("{HubStream}: Payload {1} received", _tracePrefix, id);
 
             await _onReceived!.Invoke(id, (byte[]?)payload ?? Array.Empty<byte>());
+        }
+
+        /// <summary>
+        /// Starts a span with no parent and makes it <see cref="Activity.Current"/>.
+        /// </summary>
+        private Activity? StartRootActivity(string name, ActivityKind kind, DateTimeOffset startTime = default)
+        {
+            Activity.Current = null;
+            return StartActivity(name, kind, startTime);
+        }
+
+        /// <summary>
+        /// Starts a span under <see cref="Activity.Current"/> and makes it <see cref="Activity.Current"/>.
+        /// </summary>
+        private Activity? StartActivity(string name, ActivityKind kind, DateTimeOffset startTime = default)
+        {
+            var activity = SqlServerOptions.ActivitySource.StartActivity(name, kind, default(ActivityContext), startTime: startTime);
+            activity?.SetTag("signalr.hub", _tracePrefix);
+            return activity;
+        }
+
+        /// <summary>
+        /// Records a failed query or notification as a short span with no parent.
+        /// </summary>
+        private void RecordFailure(string activityName, string description, Exception? exception = null, DateTimeOffset startTime = default)
+        {
+            var current = Activity.Current;
+            using (var activity = StartRootActivity(activityName, ActivityKind.Internal, startTime))
+            {
+                if (activity != null)
+                {
+                    SetError(activity, description, exception);
+                }
+            }
+            Activity.Current = current;
+        }
+
+        private static void SetError(Activity activity, string description, Exception? exception)
+        {
+            activity.SetStatus(ActivityStatusCode.Error, description);
+            if (exception != null)
+            {
+                // Activity.AddException needs .NET 9.
+                activity.AddEvent(new ActivityEvent("exception", tags: new ActivityTagsCollection
+                {
+                    { "exception.type", exception.GetType().FullName },
+                    { "exception.message", exception.Message },
+                    { "exception.stacktrace", exception.ToString() },
+                }));
+            }
         }
 
         /// <summary>
